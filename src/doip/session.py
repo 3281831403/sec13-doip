@@ -59,13 +59,10 @@ def profile():
 
 def normalize_vin(text):
     """Fold one vehicle identification number into its upper case form."""
-    body = _text(text, 20).strip()
-    if len(body) < VIN_LENGTH:
+    body = _text(text, 20).strip().upper()
+    if not VIN_PATTERN.fullmatch(body) or len(body) != VIN_LENGTH:
         raise ValueError(ERROR)
-    vin = body.upper()
-    if not re.fullmatch(r"[A-Z0-9]{%d}" % VIN_LENGTH, vin):
-        raise ValueError(ERROR)
-    return vin
+    return body
 
 
 def normalize_address(text, role="entity"):
@@ -78,9 +75,8 @@ def normalize_address(text, role="entity"):
     number = int(body, 16)
     if role not in ("entity", "tester"):
         raise ValueError(ERROR)
-    if role == "tester" and number == 0:
-        raise ValueError(ERROR)
-    if role == "entity" and not ENTITY_RANGE[0] <= number <= ENTITY_RANGE[1]:
+    low, high = ENTITY_RANGE if role == "entity" else TESTER_RANGE
+    if not low <= number <= high:
         raise ValueError(ERROR)
     return number
 
@@ -97,7 +93,8 @@ def parse_announcement(text):
     gid = _hex(gid, 12)
     if len(eid) != 12 or len(gid) != 12:
         raise ValueError(ERROR)
-    # the further action byte is compared as written
+    # the further action byte is case insensitive, reported lower case
+    action = action.lower()
     if action not in FURTHER_ACTIONS:
         raise ValueError(ERROR)
     return {"vin": vin, "address": address, "eid": eid, "gid": gid, "action": action}
@@ -113,7 +110,7 @@ def parse_activation(text):
     kind = kind.lower()
     if len(kind) != 2 or not HEX_PATTERN.fullmatch(kind):
         raise ValueError(ERROR)
-    if int(kind, 16) > 0xE0:
+    if kind not in ACTIVATION_TYPES:
         raise ValueError(ERROR)
     oem = oem.lower()
     if len(oem) != 4 or not HEX_PATTERN.fullmatch(oem):
@@ -138,7 +135,7 @@ def assemble_message(tester, payload_type, data):
         raise ValueError(ERROR)
     if len(body) // 2 > MAX_DATA:
         raise ValueError(ERROR)
-    length = "%04x" % len(body)
+    length = "%04x" % (len(body) // 2)
     return "%04x|%s|%s|%s" % (source, kind, length, body)
 
 
@@ -156,8 +153,10 @@ def parse_message(text):
         raise ValueError(ERROR)
     if not data or len(data) % 2 or not HEX_PATTERN.fullmatch(data):
         raise ValueError(ERROR)
+    if len(data) // 2 > MAX_DATA:
+        raise ValueError(ERROR)
     declared = int(length, 16)
-    if declared > len(data) // 2:
+    if declared != len(data) // 2:
         raise ValueError(ERROR)
     if kind not in PAYLOAD_TYPES:
         raise ValueError(ERROR)
@@ -173,7 +172,7 @@ def evaluate_session(announcement, activation, message, policy):
     if message["type"] not in allowed:
         result["reason"] = "payload_not_permitted"
         return result
-    if message["ident"] == announcement["address"]:
+    if message["ident"] != activation["tester"]:
         result["reason"] = "tester_mismatch"
         return result
     limit = policy.get("max_data", MAX_DATA)
@@ -189,14 +188,14 @@ def evaluate_session(announcement, activation, message, policy):
     return result
 
 
-def _reject(result, stage, reason, carried):
+def _reject(result, stage, reason):
     result["state"] = "rejected"
     result["stage"] = stage
     result["reason"] = reason
-    result["stages"] = list(STAGES[: STAGES.index(stage)])
+    result["stages"] = list(STAGES[: STAGES.index(stage) + 1])
     result["vin"] = ""
     result["payload"] = ""
-    result["tester"] = carried.get("tester", "")
+    result["tester"] = ""
     return result
 
 
@@ -217,23 +216,25 @@ def run_doip_session(document):
         "message",
         "policy",
     }:
-        return _reject(result, "announce", "malformed_document", {})
+        return _reject(result, "announce", "malformed_document")
     try:
         announcement = parse_announcement(document["announce"])
     except (TypeError, ValueError):
-        return _reject(result, "announce", "malformed_announcement", {})
+        return _reject(result, "announce", "malformed_announcement")
     try:
         activation = parse_activation(document["activation"])
     except (TypeError, ValueError):
-        return _reject(result, "activation", "malformed_activation", {})
-    carried = {"tester": "%04x" % activation["tester"]}
+        return _reject(result, "activation", "malformed_activation")
     try:
         message = parse_message(document["message"])
     except (TypeError, ValueError):
-        return _reject(result, "message", "malformed_message", carried)
-    verdict = evaluate_session(announcement, activation, message, document["policy"])
+        return _reject(result, "message", "malformed_message")
+    try:
+        verdict = evaluate_session(announcement, activation, message, document["policy"])
+    except (TypeError, ValueError):
+        return _reject(result, "policy", "malformed_policy")
     if verdict["state"] != "ok":
-        return _reject(result, "policy", verdict["reason"], carried)
+        return _reject(result, "policy", verdict["reason"])
     result.update(
         state="accepted",
         stage="emit",
